@@ -8,12 +8,15 @@
 
 ## Возможности
 
-* Автоматический запуск на Kaggle: локальный скрипт упаковывает и загружает код на Kaggle через официальный Kaggle CLI.
+* Автоматический запуск на Kaggle: вся папка `server/` упаковывается в zip в памяти (base64 внутри одного bootstrap-скрипта) и отправляется на Kaggle через официальный Kaggle CLI.
+* Многофайловая структура сервера: свои эндпоинты и код модели живут в `server/routes.py` (и любых доп. модулях вроде `model.py`) отдельно от инфраструктуры туннеля в `server/service.py`.
+* Контекстный менеджер `KaggleServer`: можно импортировать `with KaggleServer(...) as srv:` из `client/session.py` прямо в свой проект.
+* Локальный режим (`--local`): запуск `server/` на твоём ПК без Kaggle, Cloudflare и `ntfy` для быстрой отладки API.
 * Публичный HTTPS-туннель: автоматическая загрузка бинарного файла `cloudflared` и создание quick-туннеля `trycloudflare.com` без белого IP и проброса портов.
 * Обнаружение сервиса без настройки: используется случайный одноразовый топик `ntfy.sh` (не требует регистрации и API-ключей). При желании можно указать свой self-hosted сервер через `NTFY_SERVER`.
-* Защита одноразовым `API_KEY`: для каждой сессии генерируется случайный ключ, защищающий эндпоинты `/echo` и `/shutdown` через заголовок `X-API-Key`.
-* Прогрев туннеля (Healthcheck): сначала поднимается Uvicorn, затем создаётся туннель, и клиент ждёт готовности `/health` перед отправкой рабочих запросов.
-* Graceful Shutdown: клиент оборачивает сессию в `try/finally` и вызывает `/shutdown`, чтобы ядро завершилось со статусом `Complete` и не сжигало квоту Kaggle GPU.
+* Защита одноразовым `API_KEY`: для каждой сессии генерируется случайный ключ, автоматически защищающий все эндпоинты из `server/routes.py` и `/shutdown` через заголовок `X-API-Key`.
+* GPU Healthcheck и автовыключение по простою: `/health` возвращает информацию о GPU, а idle-watchdog автоматически гасит сервер после `--idle-timeout` секунд без запросов (по умолчанию `600`) для экономии квот.
+* Таймаут `queued` и подтверждение остановки: при зависании в `queued` дольше `--queued-timeout` (по умолчанию `30s`) ядро удаляется, а после `/shutdown` клиент ждёт подтверждения статуса `complete`.
 
 ## Архитектура работы
 
@@ -70,31 +73,43 @@ KAGGLE_API_TOKEN=your_kaggle_api_token
 
 ## Запуск
 
-Запустите точку входа:
+Запуск на Kaggle:
 
 ```bash
 python main.py
 ```
 
-Последовательность выполнения:
-1. Генерация одноразового топика `ntfy` и `API_KEY`.
-2. Сборка метаданных и запуск ядра Kaggle.
-3. Ожидание адреса Cloudflare через `ntfy`.
-4. Проверка доступности через эндпоинт `GET /health`.
-5. Отправка тестового запроса с ключом на `POST /echo`.
-6. Вызов штатного завершения работы через `POST /shutdown` (выполняется также при ошибках и `Ctrl+C`).
+Локальный запуск без Kaggle/Cloudflare/`ntfy` (для быстрой отладки API):
+
+```bash
+python main.py --local
+```
+
+Дополнительные флаги: `--port 8000`, `--idle-timeout 600` (`0` отключает), `--queued-timeout 30`, `--machine-shape NvidiaTeslaT4`.
+
+Использование из своего Python-кода:
+
+```python
+from client.session import KaggleServer
+
+with KaggleServer(local=False, kaggle_username="...", kaggle_api_token="...") as srv:
+    resp = srv.post("/echo", json={"word": "hi"})
+    print(resp.json())
+```
 
 ## Структура проекта
 
 ```text
 ├── client/
-│   └── client.py        # Опрос ntfy, проверка статуса ядра, healthcheck, остановка
+│   ├── client.py        # Опрос ntfy, таймаут queued, статус ядра, остановка и удаление
+│   └── session.py       # Упаковка zip+base64 и контекстный менеджер KaggleServer
 ├── server/
-│   └── service.py       # FastAPI-приложение, проверка API_KEY и запуск cloudflared
+│   ├── routes.py        # Твои эндпоинты FastAPI (автоматически под X-API-Key)
+│   └── service.py       # Инфраструктура: FastAPI, API_KEY, idle watchdog, cloudflared, ntfy
 ├── .gitignore           # Исключение секретов и временных файлов сборки
 ├── config.env.example   # Пример конфигурационного файла
 ├── LICENSE              # Лицензия
-├── main.py              # Клиентский сценарий запуска и оркестрации
+├── main.py              # CLI-точка входа (--local, таймауты, тестовый запрос)
 └── requirements.txt     # Зависимости Python
 ```
 

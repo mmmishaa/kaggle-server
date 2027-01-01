@@ -12,8 +12,9 @@ from pathlib import Path
 
 import requests
 import uvicorn
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
-from pydantic import BaseModel
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+
+from routes import router as user_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +27,26 @@ app = FastAPI(title="Kaggle Server")
 
 server = None
 API_KEY = os.getenv("API_KEY", "")
+_last_activity = time.monotonic()
+
+
+def detect_gpu() -> str | None:
+    try:
+        res = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            names = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            return ", ".join(names) if names else None
+    except Exception:
+        pass
+    return None
+
+
+GPU_NAME = detect_gpu()
 
 
 def verify_api_key(x_api_key: str = Header(default="")) -> None:
@@ -35,18 +56,20 @@ def verify_api_key(x_api_key: str = Header(default="")) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
+@app.middleware("http")
+async def track_activity(request: Request, call_next):
+    global _last_activity
+    if request.url.path not in ("/health", "/shutdown"):
+        _last_activity = time.monotonic()
+    return await call_next(request)
+
+
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", "gpu": GPU_NAME}
 
 
-class EchoRequest(BaseModel):
-    word: str
-
-
-@app.post("/echo", dependencies=[Depends(verify_api_key)])
-async def echo(data: EchoRequest):
-    return {"text": f"You sent: {data.word}, and my reply: bye!"}
+app.include_router(user_router, dependencies=[Depends(verify_api_key)])
 
 
 def delayed_shutdown():
@@ -203,11 +226,35 @@ def wait_for_local_server(host: str, port: int, timeout: int = 30) -> None:
     raise RuntimeError(f"Local Uvicorn server did not become ready on {url} within {timeout}s.")
 
 
+def start_idle_watchdog(idle_timeout: int) -> None:
+    if idle_timeout <= 0:
+        return
+
+    def _watch() -> None:
+        check_interval = min(10.0, max(1.0, idle_timeout / 4))
+        while server is None or not server.should_exit:
+            time.sleep(check_interval)
+            idle_for = time.monotonic() - _last_activity
+            if idle_for >= idle_timeout:
+                logger.warning(
+                    "No requests received for %.0fs (limit %ds). Shutting down...",
+                    idle_for,
+                    idle_timeout,
+                )
+                if server:
+                    server.should_exit = True
+                return
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 if __name__ == "__main__":
     HOST = os.getenv("HOST", "127.0.0.1")
     PORT = int(os.getenv("PORT", "8000"))
     NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
     NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
+    IDLE_TIMEOUT = int(os.getenv("IDLE_TIMEOUT", "600"))
+    SKIP_TUNNEL = os.getenv("SKIP_TUNNEL", "0") == "1"
 
     state = {"tunnel_proc": None, "error": None}
 
@@ -238,16 +285,20 @@ if __name__ == "__main__":
         config = uvicorn.Config(app=app, host=HOST, port=PORT, log_level="info")
         server = uvicorn.Server(config)
 
-        threading.Thread(target=bootstrap_tunnel, daemon=True).start()
+        start_idle_watchdog(IDLE_TIMEOUT)
+        if not SKIP_TUNNEL:
+            threading.Thread(target=bootstrap_tunnel, daemon=True).start()
+        else:
+            logger.info("Running in local mode (tunnel and ntfy disabled).")
 
-        logger.info("Starting Uvicorn server on %s:%d...", HOST, PORT)
+        logger.info("Starting Uvicorn server on %s:%d (GPU: %s)...", HOST, PORT, GPU_NAME or "none")
         server.run()
     finally:
         logger.info("Cleaning up server resources...")
         if state["tunnel_proc"]:
             logger.info("Stopping Cloudflare tunnel...")
             stop_process(state["tunnel_proc"])
-        if NTFY_TOPIC and state["error"] is None:
+        if not SKIP_TUNNEL and NTFY_TOPIC and state["error"] is None:
             notify_ntfy(
                 ntfy_server=NTFY_SERVER,
                 topic=NTFY_TOPIC,

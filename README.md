@@ -8,12 +8,15 @@ Designed as a template repository for prototyping, testing, and researching ML/A
 
 ## Features
 
-* Automated Kaggle Deployment: The local script packages and pushes the script to Kaggle using the official Kaggle CLI.
+* Automated Kaggle Deployment: Bundles the entire `server/` folder into an in-memory zip (base64-encoded inside a single bootstrap script) and pushes it to Kaggle via the official Kaggle CLI.
+* Multi-file Server Layout: Keep your custom endpoints and model code in `server/routes.py` (and extra modules like `model.py`) separately from the tunnel/lifecycle infrastructure in `server/service.py`.
+* Reusable Context Manager: Use `with KaggleServer(...) as srv:` from `client/session.py` to integrate the server into any Python project.
+* Local Development Mode (`--local`): Run `server/` directly on your machine without Kaggle, Cloudflare, or `ntfy` for fast debugging.
 * Public HTTPS Tunnel: Automatically downloads the `cloudflared` binary and establishes a `trycloudflare.com` quick tunnel without a static IP or port forwarding.
 * Zero-Config Service Discovery: Uses a random, one-time `ntfy.sh` topic per run (no registration or API tokens needed) to pass the dynamic tunnel URL back to the client. You can optionally point `NTFY_SERVER` to a self-hosted `ntfy` instance.
-* Per-Session API Key Protection: Generates a random `API_KEY` for each session and protects `/echo` and `/shutdown` via the `X-API-Key` header.
-* Connection Warmup (Healthcheck): Starts Uvicorn before exposing the tunnel, then polls `/health` until Cloudflare TLS edge certificates are ready.
-* Graceful Shutdown: Uses `try/finally` on the client side and calls `/shutdown` so the kernel exits cleanly with status `Complete`, helping preserve Kaggle GPU quotas.
+* Per-Session API Key Protection: Generates a random `API_KEY` for each session and automatically protects all routes in `server/routes.py` and `/shutdown` via the `X-API-Key` header.
+* GPU Healthcheck & Idle Auto-Shutdown: `/health` reports detected GPU info, and an idle watchdog shuts down the server automatically after `--idle-timeout` seconds of inactivity (default: `600`) to protect GPU quotas.
+* Queued Timeout & Graceful Shutdown: Deletes the kernel if it stays in `queued` longer than `--queued-timeout` (default: `30s`), calls `/shutdown` on exit, and confirms the `complete` status on Kaggle.
 
 ## Architecture
 
@@ -70,31 +73,43 @@ No additional accounts or tokens are required for `ntfy.sh` or Cloudflare quick 
 
 ## Usage
 
-Execute the orchestration script:
+Run on Kaggle:
 
 ```bash
 python main.py
 ```
 
-Lifecycle flow:
-1. Generate a one-time `ntfy` topic and `API_KEY`.
-2. Build kernel metadata and push code to Kaggle.
-3. Wait for the Cloudflare tunnel URL via `ntfy`.
-4. Verify endpoint availability via `GET /health`.
-5. Send a sample authenticated payload to `POST /echo`.
-6. Execute a graceful shutdown via `POST /shutdown` (also attempted on errors or `Ctrl+C`).
+Run locally without Kaggle/Cloudflare/`ntfy` (for fast API debugging):
+
+```bash
+python main.py --local
+```
+
+Optional flags: `--port 8000`, `--idle-timeout 600` (`0` disables), `--queued-timeout 30`, `--machine-shape NvidiaTeslaT4`.
+
+Using as a module in your own project:
+
+```python
+from client.session import KaggleServer
+
+with KaggleServer(local=False, kaggle_username="...", kaggle_api_token="...") as srv:
+    resp = srv.post("/echo", json={"word": "hi"})
+    print(resp.json())
+```
 
 ## Project Structure
 
 ```text
 ├── client/
-│   └── client.py        # ntfy polling, kernel status check, healthcheck, shutdown
+│   ├── client.py        # ntfy polling, queued timeout, kernel status, shutdown, delete
+│   └── session.py       # zip+base64 bundler and KaggleServer context manager
 ├── server/
-│   └── service.py       # FastAPI application, API key auth, and cloudflared runner
+│   ├── routes.py        # Your FastAPI endpoints (auto-protected by X-API-Key)
+│   └── service.py       # Infrastructure: FastAPI app, API_KEY, idle watchdog, cloudflared, ntfy
 ├── .gitignore           # Excludes environment credentials and build artifacts
 ├── config.env.example   # Environment template
 ├── LICENSE              # License file
-├── main.py              # Orchestration entrypoint
+├── main.py              # CLI entrypoint (--local, timeouts, sample request)
 └── requirements.txt     # Python dependencies
 ```
 
