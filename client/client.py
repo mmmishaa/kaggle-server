@@ -10,6 +10,54 @@ logger = logging.getLogger("KaggleClient")
 TUNNEL_URL_RE = re.compile(r"^https://[a-zA-Z0-9-]+\.trycloudflare\.com$")
 
 
+class KernelQueuedError(TimeoutError):
+    pass
+
+
+def delete_kernel(kernel_slug: str, timeout: int = 30) -> bool:
+    logger.warning(f"Deleting stuck kernel '{kernel_slug}'...")
+    try:
+        res = subprocess.run(
+            ["kaggle", "kernels", "delete", "-y", kernel_slug],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        if res.returncode == 0:
+            logger.info(f"Kernel '{kernel_slug}' deleted.")
+            return True
+        detail = res.stderr.strip() or res.stdout.strip()
+        logger.warning(f"Failed to delete kernel '{kernel_slug}': {detail}")
+    except Exception as e:
+        logger.warning(f"Error deleting kernel '{kernel_slug}': {e}")
+    return False
+
+
+def wait_for_kernel_completion(
+    kernel_slug: str,
+    timeout: int = 30,
+    poll_interval: int = 3,
+) -> bool:
+    deadline = time.time() + timeout
+    logger.info("Confirming kernel shutdown on Kaggle...")
+
+    while time.time() < deadline:
+        k_status = check_kernel_status(kernel_slug)
+        if k_status:
+            if "complete" in k_status:
+                logger.info(f"Kernel confirmed stopped: {k_status}")
+                return True
+            if "error" in k_status or "cancel" in k_status:
+                logger.warning(f"Kernel ended with status: {k_status}")
+                return False
+        time.sleep(poll_interval)
+
+    logger.warning("Timed out confirming kernel completion status.")
+    return False
+
+
 def check_kernel_status(kernel_slug: str) -> str:
     try:
         res = subprocess.run(
@@ -54,12 +102,15 @@ def wait_for_server_url(
     topic: str,
     kernel_slug: str,
     timeout: int = 300,
+    queued_timeout: int = 30,
     poll_interval: int = 5,
 ) -> str:
     url = f"{ntfy_server.rstrip('/')}/{topic}/json"
     params = {"poll": "1", "since": "all"}
 
     start_time = time.time()
+    queued_since = None
+    last_status = None
     logger.info("Waiting for Cloudflare URL via ntfy topic...")
 
     while time.time() - start_time < timeout:
@@ -87,10 +138,22 @@ def wait_for_server_url(
 
         k_status = check_kernel_status(kernel_slug)
         if k_status:
+            if k_status != last_status:
+                logger.info(f"Kernel status: {k_status}")
+                last_status = k_status
             if "error" in k_status or "cancel" in k_status:
                 raise RuntimeError(f"Kaggle kernel failed with status: {k_status}")
             if "complete" in k_status:
                 raise RuntimeError("Kaggle kernel finished unexpectedly without going online.")
+            if "queued" in k_status:
+                if queued_since is None:
+                    queued_since = time.time()
+                elif time.time() - queued_since >= queued_timeout:
+                    raise KernelQueuedError(
+                        f"Kaggle kernel stayed in 'queued' status for over {queued_timeout}s."
+                    )
+            else:
+                queued_since = None
 
         time.sleep(poll_interval)
 

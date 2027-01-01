@@ -9,7 +9,14 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-from client.client import ping_server_health, stop_server, wait_for_server_url
+from client.client import (
+    KernelQueuedError,
+    delete_kernel,
+    ping_server_health,
+    stop_server,
+    wait_for_kernel_completion,
+    wait_for_server_url,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -125,7 +132,7 @@ def main() -> None:
 
     remote_url = None
     try:
-        remote_url = wait_for_server_url(ntfy_server, ntfy_topic, slug)
+        remote_url = wait_for_server_url(ntfy_server, ntfy_topic, slug, queued_timeout=30)
         ping_server_health(remote_url)
 
         logger.info("Sending test request to Kaggle server...")
@@ -143,11 +150,16 @@ def main() -> None:
             logger.info(f"Response body: {response.json()}")
         except ValueError:
             logger.warning(f"Non-JSON response body: {response.text[:300]}")
+    except KernelQueuedError as e:
+        logger.warning(str(e))
+        delete_kernel(slug)
+        sys.exit(1)
     except KeyboardInterrupt:
         logger.warning("Interrupted by user. Attempting graceful shutdown...")
     finally:
         if remote_url:
-            stop_server(remote_url, api_key)
+            if stop_server(remote_url, api_key):
+                wait_for_kernel_completion(slug)
             logger.info("Session finished. Shutdown request sent.")
 
 
