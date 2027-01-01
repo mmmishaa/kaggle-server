@@ -2,42 +2,43 @@
 
 English | [Русский](README.ru.md)
 
-A template for deploying a remote FastAPI server inside the Kaggle environment (with GPU support), automatically exposing a secure HTTPS tunnel via Cloudflare, and syncing connection metadata via GitHub Gist.
+A template for running a temporary remote FastAPI server inside the Kaggle environment (with GPU support), exposing an HTTPS tunnel via Cloudflare, and discovering the dynamic tunnel URL through an ephemeral `ntfy.sh` topic — no GitHub account or extra tokens required.
 
-Designed as a template repository for bootstrapping and running AI/ML models.
+Designed as a template repository for prototyping, testing, and researching ML/AI models.
 
 ## Features
 
 * Automated Kaggle Deployment: The local script packages and pushes the script to Kaggle using the official Kaggle CLI.
-* Free Public HTTPS: Automatically downloads the cloudflared binary and establishes a trycloudflare.com tunnel without static IP or port forwarding.
-* Service Discovery via GitHub Gist: The remote server writes its dynamically assigned URL and status to a private Gist, and the local client automatically discovers it.
-* Connection Warmup (Healthcheck): Polling loop that ensures Cloudflare TLS edge certificates and Uvicorn are ready before data transfer begins.
-* Graceful Shutdown: Clean shutdown via the /shutdown endpoint with an exit code of 0 (Complete status) to prevent wasting Kaggle GPU quotas.
+* Public HTTPS Tunnel: Automatically downloads the `cloudflared` binary and establishes a `trycloudflare.com` quick tunnel without a static IP or port forwarding.
+* Zero-Config Service Discovery: Uses a random, one-time `ntfy.sh` topic per run (no registration or API tokens needed) to pass the dynamic tunnel URL back to the client. You can optionally point `NTFY_SERVER` to a self-hosted `ntfy` instance.
+* Per-Session API Key Protection: Generates a random `API_KEY` for each session and protects `/echo` and `/shutdown` via the `X-API-Key` header.
+* Connection Warmup (Healthcheck): Starts Uvicorn before exposing the tunnel, then polls `/health` until Cloudflare TLS edge certificates are ready.
+* Graceful Shutdown: Uses `try/finally` on the client side and calls `/shutdown` so the kernel exits cleanly with status `Complete`, helping preserve Kaggle GPU quotas.
 
 ## Architecture
 
 ```text
-[ Local Machine (main.py) ] 
+[ Local Machine (main.py) ]
        │
-       ├─► 1. Kaggle CLI: Uploads and runs server/service.py
+       ├─► 1. Generates random ntfy topic + one-time API_KEY
+       ├─► 2. Kaggle CLI: Uploads and runs server/service.py
        │
 [ Kaggle Kernel (GPU) ]
-       ├─► 2. Launches FastAPI + downloads Cloudflared
-       ├─► 3. Establishes HTTPS tunnel -> https://*.trycloudflare.com
-       └─► 4. Writes dynamic URL to GitHub Gist
+       ├─► 3. Starts FastAPI (Uvicorn) on 127.0.0.1:8000
+       ├─► 4. Downloads cloudflared & opens https://*.trycloudflare.com
+       └─► 5. Publishes URL to ephemeral ntfy topic
        │
 [ Local Machine (client) ]
-       ├─► 5. Retrieves URL from Gist
-       ├─► 6. Performs warmup check (GET /health)
-       ├─► 7. Sends inference request (POST /echo)
-       └─► 8. Triggers remote shutdown (POST /shutdown)
+       ├─► 6. Polls ntfy topic and validates tunnel URL
+       ├─► 7. Performs warmup check (GET /health)
+       ├─► 8. Sends authenticated request (POST /echo)
+       └─► 9. Always triggers remote shutdown (POST /shutdown)
 ```
 
 ## Prerequisites
 
 * Python 3.10+
 * Kaggle account with API credentials configured.
-* GitHub account.
 
 ## Installation & Setup
 
@@ -54,19 +55,18 @@ cd kaggle-server
 pip install -r requirements.txt
 ```
 
-3. Create a GitHub Access Token:
-   Go to GitHub: Settings -> Developer Settings -> Personal access tokens -> Tokens (classic). Generate a new token and make sure to check the `gist` permission scope.
-
-4. Create a `config.env` file in the root folder with the following variables:
+3. Copy `config.env.example` to `config.env` and fill in your Kaggle credentials:
 
 ```env
-GITHUB_TOKEN=ghp_your_github_token_here
-GIST_ID=
 KAGGLE_USERNAME=your_kaggle_username
 KAGGLE_API_TOKEN=your_kaggle_api_token
+
+# Optional settings
+# NTFY_SERVER=https://ntfy.sh
+# KAGGLE_MACHINE_SHAPE=NvidiaTeslaT4
 ```
 
-If `GIST_ID=` is left empty, the script automatically provisions a new private Gist on the first run and writes its ID into this file.
+No additional accounts or tokens are required for `ntfy.sh` or Cloudflare quick tunnels.
 
 ## Usage
 
@@ -77,23 +77,34 @@ python main.py
 ```
 
 Lifecycle flow:
-1. Initialize / reset state in GitHub Gist.
+1. Generate a one-time `ntfy` topic and `API_KEY`.
 2. Build kernel metadata and push code to Kaggle.
-3. Await the Cloudflare tunnel URL from Gist.
-4. Verify endpoint availability via /health.
-5. Send a sample payload to /echo.
-6. Execute a graceful shutdown via /shutdown.
+3. Wait for the Cloudflare tunnel URL via `ntfy`.
+4. Verify endpoint availability via `GET /health`.
+5. Send a sample authenticated payload to `POST /echo`.
+6. Execute a graceful shutdown via `POST /shutdown` (also attempted on errors or `Ctrl+C`).
 
 ## Project Structure
 
 ```text
 ├── client/
-│   ├── client.py        # Gist polling, healthcheck validation, shutdown requests
-│   └── gist_init.py     # Automatic private Gist provisioning
+│   └── client.py        # ntfy polling, kernel status check, healthcheck, shutdown
 ├── server/
-│   └── service.py       # FastAPI application and Cloudflare tunnel runner
+│   └── service.py       # FastAPI application, API key auth, and cloudflared runner
 ├── .gitignore           # Excludes environment credentials and build artifacts
 ├── config.env.example   # Environment template
+├── LICENSE              # License file
 ├── main.py              # Orchestration entrypoint
 └── requirements.txt     # Python dependencies
 ```
+
+## Disclaimer & Acceptable Use
+
+This project is intended solely for educational purposes, research, and short-term personal prototyping of ML/AI models.
+
+Users are responsible for complying with the terms of service of all third-party platforms used by this template:
+- **Kaggle Terms of Use & Acceptable Use Policy**: Do not use free Kaggle GPU resources for persistent production hosting, continuous 24/7 APIs, resource farming, commercial serving, or bypassing weekly quota limits. Violations may result in account restrictions or suspension.
+- **Cloudflare Terms of Service**: `trycloudflare.com` quick tunnels are intended for development and testing, not production workloads.
+- **ntfy Terms of Service**: When using the public `ntfy.sh` instance, do not abuse rate limits or transmit sensitive data over it.
+
+This software is provided "as is", without warranty of any kind. The author is not responsible for any account bans, quota loss, data exposure, or other damages resulting from its use.

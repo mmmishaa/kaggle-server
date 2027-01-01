@@ -1,28 +1,13 @@
 import json
 import logging
-import time
+import re
 import subprocess
+import time
 import requests
 
-logger = logging.getLogger("GistClient")
-GITHUB_API_URL = "https://api.github.com/gists"
+logger = logging.getLogger("KaggleClient")
 
-
-def reset_gist_status(gist_id: str, github_token: str) -> None:
-    url = f"{GITHUB_API_URL}/{gist_id}"
-    payload = {
-        "files": {
-            "server_info.json": {
-                "content": json.dumps({"status": "pending", "url": None})
-            }
-        }
-    }
-    headers = {
-        "Authorization": f"Bearer {github_token}",
-        "Accept": "application/vnd.github+json",
-    }
-    requests.patch(url, json=payload, headers=headers, timeout=10)
-    logger.info("Gist status reset to 'pending'.")
+TUNNEL_URL_RE = re.compile(r"^https://[a-zA-Z0-9-]+\.trycloudflare\.com$")
 
 
 def check_kernel_status(kernel_slug: str) -> str:
@@ -42,29 +27,63 @@ def check_kernel_status(kernel_slug: str) -> str:
     return ""
 
 
-def wait_for_server_url(gist_id: str, github_token: str, kernel_slug: str, timeout: int = 300) -> str:
-    url = f"{GITHUB_API_URL}/{gist_id}"
-    headers = {
-        "Authorization": f"Bearer {github_token}",
-        "Accept": "application/vnd.github+json",
-    }
+def _parse_ntfy_messages(body: str) -> list[dict]:
+    messages = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("event") != "message":
+            continue
+        raw_message = event.get("message", "")
+        try:
+            payload = json.loads(raw_message)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            messages.append(payload)
+    return messages
+
+
+def wait_for_server_url(
+    ntfy_server: str,
+    topic: str,
+    kernel_slug: str,
+    timeout: int = 300,
+    poll_interval: int = 5,
+) -> str:
+    url = f"{ntfy_server.rstrip('/')}/{topic}/json"
+    params = {"poll": "1", "since": "all"}
 
     start_time = time.time()
-    logger.info("Waiting for Cloudflare URL in Gist...")
+    logger.info("Waiting for Cloudflare URL via ntfy topic...")
 
     while time.time() - start_time < timeout:
         try:
-            res = requests.get(url, headers=headers, timeout=5)
+            res = requests.get(url, params=params, timeout=10)
             if res.status_code == 200:
-                files = res.json().get("files", {})
-                if "server_info.json" in files:
-                    content = json.loads(files["server_info.json"]["content"])
-                    if content.get("status") == "online" and content.get("url"):
-                        server_url = content["url"]
+                for payload in reversed(_parse_ntfy_messages(res.text)):
+                    status = payload.get("status")
+                    if status == "error":
+                        detail = payload.get("error", "unknown error")
+                        raise RuntimeError(f"Kaggle server reported error: {detail}")
+                    server_url = (payload.get("url") or "").strip().rstrip("/")
+                    if status == "online" and server_url:
+                        if not TUNNEL_URL_RE.match(server_url):
+                            logger.warning(f"Ignoring unexpected tunnel URL: {server_url}")
+                            continue
                         logger.info(f"Server is online: {server_url}")
                         return server_url
+            else:
+                logger.warning(f"Unexpected ntfy HTTP status: {res.status_code}")
+        except RuntimeError:
+            raise
         except Exception as e:
-            logger.warning(f"Error fetching Gist: {e}")
+            logger.warning(f"Error polling ntfy: {e}")
 
         k_status = check_kernel_status(kernel_slug)
         if k_status:
@@ -73,13 +92,13 @@ def wait_for_server_url(gist_id: str, github_token: str, kernel_slug: str, timeo
             if "complete" in k_status:
                 raise RuntimeError("Kaggle kernel finished unexpectedly without going online.")
 
-        time.sleep(5)
+        time.sleep(poll_interval)
 
-    raise TimeoutError("Timed out waiting for server to publish URL to Gist.")
+    raise TimeoutError("Timed out waiting for server to publish URL via ntfy.")
 
 
 def ping_server_health(server_url: str, max_retries: int = 15, delay: int = 3) -> bool:
-    health_url = f"{server_url}/health"
+    health_url = f"{server_url.rstrip('/')}/health"
     logger.info("Verifying server healthcheck...")
 
     for attempt in range(1, max_retries + 1):
@@ -88,7 +107,7 @@ def ping_server_health(server_url: str, max_retries: int = 15, delay: int = 3) -
             if res.status_code == 200 and res.json().get("status") == "ok":
                 logger.info("Server is fully healthy and ready to accept requests.")
                 return True
-        except requests.exceptions.RequestException:
+        except (requests.exceptions.RequestException, ValueError):
             logger.info(f"Warming up tunnel (attempt {attempt}/{max_retries})...")
 
         time.sleep(delay)
@@ -96,13 +115,19 @@ def ping_server_health(server_url: str, max_retries: int = 15, delay: int = 3) -
     raise TimeoutError("Server healthcheck failed after multiple attempts.")
 
 
-def stop_server(server_url: str, timeout: int = 10) -> bool:
+def stop_server(server_url: str, api_key: str, timeout: int = 10) -> bool:
     try:
         logger.info("Sending shutdown request to server...")
-        res = requests.post(f"{server_url}/shutdown", timeout=timeout)
+        headers = {"X-API-Key": api_key}
+        res = requests.post(
+            f"{server_url.rstrip('/')}/shutdown",
+            headers=headers,
+            timeout=timeout,
+        )
         if res.status_code == 200:
             logger.info("Shutdown command accepted by Kaggle server.")
             return True
+        logger.warning(f"Shutdown returned HTTP {res.status_code}: {res.text}")
     except Exception as e:
         logger.warning(f"Failed to cleanly shutdown server via HTTP: {e}")
     return False

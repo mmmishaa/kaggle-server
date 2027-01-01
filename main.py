@@ -1,60 +1,53 @@
-import os
-import sys
 import json
-import subprocess
 import logging
+import os
+import secrets
+import subprocess
+import sys
 from pathlib import Path
-from dotenv import load_dotenv, set_key
-import requests
-import time
 
-from client.gist_init import create_registry_gist
-from client.client import reset_gist_status, wait_for_server_url, stop_server, ping_server_health
+import requests
+from dotenv import load_dotenv
+
+from client.client import ping_server_health, stop_server, wait_for_server_url
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%H:%M:%S"
+    datefmt="%H:%M:%S",
 )
-logger = logging.getLogger("GistClient")
+logger = logging.getLogger("KaggleClient")
 
-load_dotenv('config.env')
+DEFAULT_NTFY_SERVER = "https://ntfy.sh"
+DEFAULT_MACHINE_SHAPE = "NvidiaTeslaT4"
 
-GITHUB_TOKEN = os.getenv('GITHUB_TOKEN')
-GIST_ID = os.getenv('GIST_ID')
-KAGGLE_USERNAME = os.getenv('KAGGLE_USERNAME')
-KAGGLE_API_TOKEN = os.getenv('KAGGLE_API_TOKEN')
 
-if not KAGGLE_USERNAME or not KAGGLE_API_TOKEN or not GITHUB_TOKEN:
-    logger.error("Missing credentials in config.env")
-    sys.exit(1)
-
-os.environ["KAGGLE_USERNAME"] = KAGGLE_USERNAME
-os.environ["KAGGLE_KEY"] = KAGGLE_API_TOKEN
-
-if not GIST_ID:
-    GIST_ID = create_registry_gist(GITHUB_TOKEN)
-    set_key("config.env", "GIST_ID", GIST_ID)
-
-GITHUB_API_URL = "https://api.github.com/gists"
-
-def run_command(cmd: list, timeout: int = 60):
+def run_command(cmd: list, timeout: int = 60) -> tuple[bool, str]:
     try:
         res = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            encoding='utf-8',
-            errors='replace',
-            timeout=timeout
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
         )
-        return (res.returncode == 0, res.stdout.strip() if res.returncode == 0 else res.stderr.strip())
+        output = res.stdout.strip() if res.returncode == 0 else (res.stderr.strip() or res.stdout.strip())
+        return res.returncode == 0, output
     except Exception as e:
         return False, str(e)
 
-def build_kernel_payload(kernel_dir: Path):
+
+def build_kernel_payload(
+    kernel_dir: Path,
+    kaggle_username: str,
+    ntfy_server: str,
+    ntfy_topic: str,
+    api_key: str,
+    machine_shape: str = DEFAULT_MACHINE_SHAPE,
+) -> str:
     kernel_dir.mkdir(exist_ok=True, parents=True)
-    kernel_slug = f"{KAGGLE_USERNAME}/kaggle-server"
+    kernel_slug = f"{kaggle_username}/kaggle-server"
 
     metadata = {
         "id": kernel_slug,
@@ -62,13 +55,13 @@ def build_kernel_payload(kernel_dir: Path):
         "code_file": "service.py",
         "language": "python",
         "kernel_type": "script",
-        "is_private": "true",
-        "accelerator": "NvidiaTeslaT4Highmem",
-        "machine_shape": "NvidiaTeslaT4",
-        "enable_internet": "true",
+        "is_private": True,
+        "enable_gpu": True,
+        "machine_shape": machine_shape,
+        "enable_internet": True,
         "dataset_sources": [],
         "competition_sources": [],
-        "kernel_sources": []
+        "kernel_sources": [],
     }
 
     with open(kernel_dir / "kernel-metadata.json", "w", encoding="utf-8") as f:
@@ -76,48 +69,87 @@ def build_kernel_payload(kernel_dir: Path):
 
     source_service_file = Path("server/service.py")
     if not source_service_file.exists():
-        logger.error("Source file 'server/service.py' not found!")
-        sys.exit(1)
+        raise FileNotFoundError("Source file 'server/service.py' not found!")
 
     clean_code = source_service_file.read_text(encoding="utf-8")
 
     injected_header = (
-        f'import os\n'
-        f'os.environ["GIST_ID"] = "{GIST_ID}"\n'
-        f'os.environ["GITHUB_TOKEN"] = "{GITHUB_TOKEN}"\n\n'
+        "import os\n"
+        f"os.environ['NTFY_SERVER'] = {json.dumps(ntfy_server)}\n"
+        f"os.environ['NTFY_TOPIC'] = {json.dumps(ntfy_topic)}\n"
+        f"os.environ['API_KEY'] = {json.dumps(api_key)}\n\n"
     )
 
     target_service_file = kernel_dir / "service.py"
     target_service_file.write_text(injected_header + clean_code, encoding="utf-8")
-    
+
     logger.info("Kernel payload successfully built from 'server/service.py'.")
     return kernel_slug
 
-if __name__ == '__main__':
-    KERNEL_FOLDER = Path("./kernel_folder")
 
-    reset_gist_status(GIST_ID, GITHUB_TOKEN)
+def main() -> None:
+    load_dotenv("config.env")
 
-    slug = build_kernel_payload(KERNEL_FOLDER)
+    kaggle_username = os.getenv("KAGGLE_USERNAME")
+    kaggle_api_token = os.getenv("KAGGLE_API_TOKEN")
+    ntfy_server = os.getenv("NTFY_SERVER", DEFAULT_NTFY_SERVER)
+    machine_shape = os.getenv("KAGGLE_MACHINE_SHAPE", DEFAULT_MACHINE_SHAPE)
+
+    if not kaggle_username or not kaggle_api_token:
+        logger.error("Missing KAGGLE_USERNAME or KAGGLE_API_TOKEN in config.env")
+        sys.exit(1)
+
+    os.environ["KAGGLE_USERNAME"] = kaggle_username
+    os.environ["KAGGLE_KEY"] = kaggle_api_token
+    os.environ["KAGGLE_API_TOKEN"] = kaggle_api_token
+
+    ntfy_topic = f"kgl-{secrets.token_urlsafe(24)}"
+    api_key = secrets.token_urlsafe(32)
+    kernel_folder = Path("./kernel_folder")
+
+    slug = build_kernel_payload(
+        kernel_dir=kernel_folder,
+        kaggle_username=kaggle_username,
+        ntfy_server=ntfy_server,
+        ntfy_topic=ntfy_topic,
+        api_key=api_key,
+        machine_shape=machine_shape,
+    )
+
     logger.info(f"Pushing kernel '{slug}' to Kaggle...")
-    success, out = run_command(["kaggle", "kernels", "push", "-p", str(KERNEL_FOLDER)])
+    success, out = run_command(["kaggle", "kernels", "push", "-p", str(kernel_folder)])
     if not success:
         logger.error(f"Push failed: {out}")
         sys.exit(1)
     logger.info(f"Push success: {out}")
 
-    remote_url = wait_for_server_url(GIST_ID, GITHUB_TOKEN, slug)
+    remote_url = None
+    try:
+        remote_url = wait_for_server_url(ntfy_server, ntfy_topic, slug)
+        ping_server_health(remote_url)
 
-    ping_server_health(remote_url)
+        logger.info("Sending test request to Kaggle server...")
+        payload = {"word": "Hello, cloud server!"}
+        response = requests.post(
+            f"{remote_url}/echo",
+            json=payload,
+            headers={"X-API-Key": api_key},
+            timeout=15,
+        )
+        response.raise_for_status()
 
-    logger.info("Sending test request to Kaggle server...")
+        logger.info(f"Server response code: {response.status_code}")
+        try:
+            logger.info(f"Response body: {response.json()}")
+        except ValueError:
+            logger.warning(f"Non-JSON response body: {response.text[:300]}")
+    except KeyboardInterrupt:
+        logger.warning("Interrupted by user. Attempting graceful shutdown...")
+    finally:
+        if remote_url:
+            stop_server(remote_url, api_key)
+            logger.info("Session finished. Shutdown request sent.")
 
-    payload = {"word": "Hello, cloud server!"}
 
-    response = requests.post(f"{remote_url}/echo", json=payload, timeout=15)
-    
-    logger.info(f"Server response code: {response.status_code}")
-    logger.info(f"Response body: {response.json()}")
-
-    stop_server(remote_url)
-    logger.info("Session finished successfully. Server is shutting down.")
+if __name__ == "__main__":
+    main()
